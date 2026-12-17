@@ -75,8 +75,10 @@ import static org.apache.flink.kubernetes.operator.api.status.FlinkBlueGreenDepl
  *   <li>The handler invokes {@link BlueGreenDeploymentService} operations.
  *   <li>Return an {@link UpdateControl} with the next reconciliation schedule.
  * </ol>
+ *
+ * <p>Primary delete events allow the controller to clear cached status without a finalizer.
  */
-@ControllerConfiguration
+@ControllerConfiguration(triggerReconcilerOnAllEvents = true)
 public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueGreenDeployment> {
 
     private static final Logger LOG =
@@ -88,8 +90,7 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
     private final StatusRecorder<FlinkBlueGreenDeployment, FlinkBlueGreenDeploymentStatus>
             statusRecorder;
 
-    /** UID of the resource whose status is cached under each name. */
-    private final Map<ResourceID, String> cachedStatusOwners = new ConcurrentHashMap<>();
+    private final Map<ResourceID, CachedParent> cachedParents = new ConcurrentHashMap<>();
 
     public FlinkBlueGreenDeploymentController(
             FlinkResourceContextFactory ctxFactory,
@@ -118,12 +119,36 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
     public UpdateControl<FlinkBlueGreenDeployment> reconcile(
             FlinkBlueGreenDeployment bgDeployment, Context<FlinkBlueGreenDeployment> josdkContext)
             throws Exception {
+        final var resourceId = ResourceID.fromResource(bgDeployment);
+        final var metadata = bgDeployment.getMetadata();
+        final var cached = cachedParents.get(resourceId);
+        final boolean sameUid = cached != null && Objects.equals(cached.uid(), metadata.getUid());
+        if (josdkContext.isPrimaryResourceDeleted() || bgDeployment.isMarkedForDeletion()) {
+            if (sameUid) {
+                cachedParents.remove(resourceId);
+                statusRecorder.cleanupForDeletion(bgDeployment);
+            }
+            return UpdateControl.noUpdate();
+        }
+
         if (CanaryResourceManager.isCanaryResource(bgDeployment)) {
             LOG.warn(
                     "Canary resources must be FlinkDeployment resources, skipping the canary FlinkBlueGreenDeployment");
             return UpdateControl.noUpdate();
         }
 
+        // JOSDK serializes reconciliations by resource ID. Never apply the latest status to
+        // an older spec: a stale opt-out could otherwise delete a newly managed HTTPRoute.
+        final long generation = Objects.requireNonNullElse(metadata.getGeneration(), 0L);
+        if (sameUid && generation < cached.generation()) {
+            return UpdateControl.noUpdate();
+        }
+        if (!sameUid || generation > cached.generation()) {
+            if (cached != null && !sameUid) {
+                statusRecorder.cleanupForDeletion(bgDeployment);
+            }
+            cachedParents.put(resourceId, new CachedParent(metadata.getUid(), generation));
+        }
         updateStatusFromCache(bgDeployment);
         FlinkBlueGreenDeploymentStatus deploymentStatus = bgDeployment.getStatus();
 
@@ -177,14 +202,6 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
      * pending HTTPRoute drain. Use the status this operator last wrote for the same resource.
      */
     private void updateStatusFromCache(FlinkBlueGreenDeployment bgDeployment) {
-        final var resourceId = ResourceID.fromResource(bgDeployment);
-        final var uid = Objects.requireNonNullElse(bgDeployment.getMetadata().getUid(), "");
-        final var previousUid = cachedStatusOwners.put(resourceId, uid);
-        if (previousUid != null && !previousUid.equals(uid)) {
-            // A recreated resource must not inherit the status of a deleted one with its name.
-            statusRecorder.cleanupForDeletion(bgDeployment);
-        }
-
         if (bgDeployment.getStatus() != null) {
             statusRecorder.updateStatusFromCache(bgDeployment);
             return;
@@ -203,4 +220,6 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
         status.setBlueGreenState(INITIALIZING_BLUE);
         return status;
     }
+
+    private record CachedParent(String uid, long generation) {}
 }
