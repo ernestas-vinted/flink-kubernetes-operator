@@ -28,7 +28,7 @@ Set `spec.httpRoute` on an application or session `FlinkDeployment` to expose th
 Deployments that have never set this field require no Gateway API resources or permissions.
 [Ingress]({{< ref "docs/custom-resource/ingress" >}}) continues to work independently.
 
-This field is for `FlinkDeployment` resources outside a blue/green rollout.
+For a blue/green rollout, configure [the parent HTTPRoute]({{< ref "docs/managing/bluegreen-deployments#gateway-api-httproute" >}}) on the `FlinkBlueGreenDeployment`.
 On Kubernetes clusters that enforce CRD CEL validation, the blue/green CRD rejects `spec.template.spec.httpRoute` because exposing both child deployments would send traffic to the candidate before cutover.
 On clusters that do not enforce CEL validation, or with older CRDs, the operator ignores this field on blue/green children and removes any route it previously managed for the child.
 
