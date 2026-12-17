@@ -36,12 +36,16 @@ import io.javaoperatorsdk.operator.api.reconciler.ControllerConfiguration;
 import io.javaoperatorsdk.operator.api.reconciler.EventSourceContext;
 import io.javaoperatorsdk.operator.api.reconciler.Reconciler;
 import io.javaoperatorsdk.operator.api.reconciler.UpdateControl;
+import io.javaoperatorsdk.operator.processing.event.ResourceID;
 import io.javaoperatorsdk.operator.processing.event.source.EventSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.apache.flink.kubernetes.operator.api.status.FlinkBlueGreenDeploymentState.INITIALIZING_BLUE;
 
@@ -84,6 +88,9 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
     private final StatusRecorder<FlinkBlueGreenDeployment, FlinkBlueGreenDeploymentStatus>
             statusRecorder;
 
+    /** UID of the resource whose status is cached under each name. */
+    private final Map<ResourceID, String> cachedStatusOwners = new ConcurrentHashMap<>();
+
     public FlinkBlueGreenDeploymentController(
             FlinkResourceContextFactory ctxFactory,
             FlinkConfigManager flinkConfigManager,
@@ -117,6 +124,7 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
             return UpdateControl.noUpdate();
         }
 
+        updateStatusFromCache(bgDeployment);
         FlinkBlueGreenDeploymentStatus deploymentStatus = bgDeployment.getStatus();
 
         if (deploymentStatus == null) {
@@ -162,5 +170,37 @@ public class FlinkBlueGreenDeploymentController implements Reconciler<FlinkBlueG
             statusRecorder.patchAndCacheStatus(bgDeployment, josdkContext.getClient());
             return updateControl;
         }
+    }
+
+    /**
+     * Child events can deliver a parent snapshot older than status written earlier, such as a
+     * pending HTTPRoute drain. Use the status this operator last wrote for the same resource.
+     */
+    private void updateStatusFromCache(FlinkBlueGreenDeployment bgDeployment) {
+        final var resourceId = ResourceID.fromResource(bgDeployment);
+        final var uid = Objects.requireNonNullElse(bgDeployment.getMetadata().getUid(), "");
+        final var previousUid = cachedStatusOwners.put(resourceId, uid);
+        if (previousUid != null && !previousUid.equals(uid)) {
+            // A recreated resource must not inherit the status of a deleted one with its name.
+            statusRecorder.cleanupForDeletion(bgDeployment);
+        }
+
+        if (bgDeployment.getStatus() != null) {
+            statusRecorder.updateStatusFromCache(bgDeployment);
+            return;
+        }
+        // The recorder and metrics need a typed status with a state. Without a cached status,
+        // keep the snapshot uninitialized so that the status is initialized as before.
+        bgDeployment.setStatus(initialStatusPlaceholder());
+        statusRecorder.updateStatusFromCache(bgDeployment);
+        if (initialStatusPlaceholder().equals(bgDeployment.getStatus())) {
+            bgDeployment.setStatus(null);
+        }
+    }
+
+    private static FlinkBlueGreenDeploymentStatus initialStatusPlaceholder() {
+        final var status = new FlinkBlueGreenDeploymentStatus();
+        status.setBlueGreenState(INITIALIZING_BLUE);
+        return status;
     }
 }

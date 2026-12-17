@@ -224,16 +224,17 @@ public class BlueGreenDeploymentService {
             }
         }
 
+        // A replayed HTTPRoute promotion can make the target active before its job recovers,
+        // and the route can be opted out of before it does.
+        if (context.getDeploymentStatus().getJobStatus().getState() == JobStatus.RECONCILING) {
+            final var active = context.getDeploymentByType(currentBlueGreenDeploymentType);
+            if (active != null && !isChildSuspended(active) && isFlinkDeploymentReady(active)) {
+                return patchStatusUpdateControl(context, null, JobStatus.RUNNING, null)
+                        .rescheduleAfter(getReconciliationReschedInterval(context));
+            }
+        }
         // Avoid requiring an HTTPRoute informer (and the Gateway API CRDs) on every cluster.
         if (context.getBgDeployment().getSpec().getHttpRoute() != null) {
-            // A replayed promotion can make the target active before its job recovers.
-            if (context.getDeploymentStatus().getJobStatus().getState() == JobStatus.RECONCILING) {
-                final var active = context.getDeploymentByType(currentBlueGreenDeploymentType);
-                if (active != null && !isChildSuspended(active) && isFlinkDeploymentReady(active)) {
-                    return patchStatusUpdateControl(context, null, JobStatus.RUNNING, null)
-                            .rescheduleAfter(getReconciliationReschedInterval(context));
-                }
-            }
             return UpdateControl.<FlinkBlueGreenDeployment>noUpdate()
                     .rescheduleAfter(getReconciliationReschedInterval(context));
         }
@@ -487,11 +488,16 @@ public class BlueGreenDeploymentService {
     public UpdateControl<FlinkBlueGreenDeployment> monitorTransition(
             BlueGreenContext context, BlueGreenDeploymentType currentBlueGreenDeploymentType) {
 
-        var updateControl =
-                handleSpecChangesDuringTransition(context, currentBlueGreenDeploymentType);
+        // Once the candidate may serve traffic, patching it would restart a serving job and
+        // could interrupt a promotion whose source is already deleted. The spec change stays
+        // unreconciled and is applied from the active state after finalization.
+        if (!Boolean.TRUE.equals(context.getDeploymentStatus().getHttpRouteDrainPending())) {
+            var updateControl =
+                    handleSpecChangesDuringTransition(context, currentBlueGreenDeploymentType);
 
-        if (updateControl != null) {
-            return updateControl;
+            if (updateControl != null) {
+                return updateControl;
+            }
         }
 
         TransitionState transitionState =
