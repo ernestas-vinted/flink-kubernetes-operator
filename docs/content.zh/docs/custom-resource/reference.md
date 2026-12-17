@@ -82,7 +82,7 @@ This serves as a full reference for the FlinkDeployment, FlinkSessionJob, FlinkS
 | controllerName | @io.fabric8.generator.annotation.Pattern("^[^/ ]+/[^ ]+$") java.lang.String | Controller name from the GatewayClass whose route conditions acknowledge traffic changes. |
 | gatewayNamespace | java.lang.String | Namespace of the Gateway. Defaults to the blue/green deployment namespace. |
 | sectionName | java.lang.String | Listener name on the Gateway. Defaults to all compatible listeners. |
-| hostnames | java.util.List<java.lang.String> | Hostnames matched by the route. Defaults to all hostnames allowed by the listener. |
+| hostnames | @io.fabric8.generator.annotation.Size(max=16L) java.util.List<java.lang.String> | Hostnames matched by the route. Defaults to all hostnames allowed by the listener. |
 
 ### CheckpointSpec
 **Class**: org.apache.flink.kubernetes.operator.api.spec.CheckpointSpec

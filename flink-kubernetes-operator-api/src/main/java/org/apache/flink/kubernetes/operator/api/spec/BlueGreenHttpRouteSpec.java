@@ -22,6 +22,7 @@ import org.apache.flink.annotation.Experimental;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import io.fabric8.generator.annotation.Pattern;
 import io.fabric8.generator.annotation.Required;
+import io.fabric8.generator.annotation.Size;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -55,5 +56,6 @@ public class BlueGreenHttpRouteSpec {
     private String sectionName;
 
     /** Hostnames matched by the route. Defaults to all hostnames allowed by the listener. */
+    @Size(max = 16)
     private List<String> hostnames;
 }
