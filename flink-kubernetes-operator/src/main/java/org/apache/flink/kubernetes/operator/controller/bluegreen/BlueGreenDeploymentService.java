@@ -121,6 +121,17 @@ public class BlueGreenDeploymentService {
     public UpdateControl<FlinkBlueGreenDeployment> checkAndInitiateDeployment(
             BlueGreenContext context, BlueGreenDeploymentType currentBlueGreenDeploymentType) {
 
+        // A replayed HTTPRoute promotion can make the target active before its job recovers,
+        // and the route can be opted out of before it does. Report the recovery before acting on
+        // a deferred spec change.
+        if (context.getDeploymentStatus().getJobStatus().getState() == JobStatus.RECONCILING) {
+            final var active = context.getDeploymentByType(currentBlueGreenDeploymentType);
+            if (active != null && !isChildSuspended(active) && isFlinkDeploymentReady(active)) {
+                return patchStatusUpdateControl(context, null, JobStatus.RUNNING, null)
+                        .rescheduleAfter(getReconciliationReschedInterval(context));
+            }
+        }
+
         BlueGreenDiffType specDiff = getSpecDiff(context);
 
         if (specDiff != BlueGreenDiffType.IGNORE) {
@@ -205,6 +216,13 @@ public class BlueGreenDeploymentService {
                             currentFlinkDeployment.getMetadata().getName());
                     return patchFlinkDeployment(context, currentBlueGreenDeploymentType);
                 }
+            } else if (currentFlinkDeployment != null
+                    && context.getDeploymentStatus().getJobStatus().getState()
+                            == JobStatus.RECONCILING) {
+                // A replayed promotion left its sole survivor recovering. Keep the change pending
+                // until it is ready instead of failing and dropping it.
+                return UpdateControl.<FlinkBlueGreenDeployment>noUpdate()
+                        .rescheduleAfter(getReconciliationReschedInterval(context));
             } else {
                 if (context.getDeploymentStatus().getJobStatus().getState() != JobStatus.FAILING) {
                     setLastReconciledSpec(context);
@@ -224,15 +242,6 @@ public class BlueGreenDeploymentService {
             }
         }
 
-        // A replayed HTTPRoute promotion can make the target active before its job recovers,
-        // and the route can be opted out of before it does.
-        if (context.getDeploymentStatus().getJobStatus().getState() == JobStatus.RECONCILING) {
-            final var active = context.getDeploymentByType(currentBlueGreenDeploymentType);
-            if (active != null && !isChildSuspended(active) && isFlinkDeploymentReady(active)) {
-                return patchStatusUpdateControl(context, null, JobStatus.RUNNING, null)
-                        .rescheduleAfter(getReconciliationReschedInterval(context));
-            }
-        }
         // Avoid requiring an HTTPRoute informer (and the Gateway API CRDs) on every cluster.
         if (context.getBgDeployment().getSpec().getHttpRoute() != null) {
             return UpdateControl.<FlinkBlueGreenDeployment>noUpdate()
@@ -488,6 +497,15 @@ public class BlueGreenDeploymentService {
     public UpdateControl<FlinkBlueGreenDeployment> monitorTransition(
             BlueGreenContext context, BlueGreenDeploymentType currentBlueGreenDeploymentType) {
 
+        final var status = context.getDeploymentStatus();
+        final boolean routed = context.getBgDeployment().getSpec().getHttpRoute() != null;
+        final var source = context.getDeploymentByType(currentBlueGreenDeploymentType);
+        final boolean sourceRetired = source == null || source.isMarkedForDeletion();
+        if (!routed && !sourceRetired) {
+            // After an opt-out the source still serves and no route can expose the candidate.
+            status.setHttpRouteDrainPending(null);
+        }
+
         // Once the candidate may serve traffic, patching it would restart a serving job and
         // could interrupt a promotion whose source is already deleted. The spec change stays
         // unreconciled and is applied from the active state after finalization.
@@ -506,7 +524,19 @@ public class BlueGreenDeploymentService {
         final boolean ready =
                 !isChildSuspended(transitionState.nextDeployment)
                         && isFlinkDeploymentReady(transitionState.nextDeployment);
-        if (context.getBgDeployment().getSpec().getHttpRoute() != null) {
+        if (Boolean.TRUE.equals(status.getHttpRouteDrainPending()) && sourceRetired) {
+            // Source deletion can succeed before the parent status write. Rollback is no longer
+            // possible, even if the promoted child has since lost readiness or the route was
+            // opted out of.
+            if (routed) {
+                BlueGreenHttpRoute.reconcile(context, transitionState.nextDeployment);
+            }
+            return finalizeBlueGreenDeployment(
+                    context,
+                    transitionState.nextState,
+                    ready ? JobStatus.RUNNING : JobStatus.RECONCILING);
+        }
+        if (routed) {
             final var waitForRoute = reconcileTransitionRoute(context, transitionState, ready);
             if (waitForRoute != null) {
                 return waitForRoute;
@@ -539,18 +569,6 @@ public class BlueGreenDeploymentService {
     private UpdateControl<FlinkBlueGreenDeployment> reconcileTransitionRoute(
             BlueGreenContext context, TransitionState transition, boolean ready) {
         final var status = context.getDeploymentStatus();
-        if (Boolean.TRUE.equals(status.getHttpRouteDrainPending())
-                && (transition.currentDeployment == null
-                        || transition.currentDeployment.isMarkedForDeletion())) {
-            // Source deletion can succeed before the parent status write. Rollback is no longer
-            // possible, even if the promoted child has since lost readiness.
-            BlueGreenHttpRoute.reconcile(context, transition.nextDeployment);
-            return finalizeBlueGreenDeployment(
-                    context,
-                    transition.nextState,
-                    ready ? JobStatus.RUNNING : JobStatus.RECONCILING);
-        }
-
         if (transition.currentDeployment == null
                 || isChildSuspended(transition.currentDeployment)) {
             // In-place patches can have a suspended sibling retained after an earlier abort.

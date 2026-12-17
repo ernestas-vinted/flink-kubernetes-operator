@@ -50,8 +50,9 @@ public final class BlueGreenHttpRoute {
             client.resource(route).lockResourceVersion().delete();
         }
         context.getDeploymentStatus().setHttpRouteManaged(null);
-        context.getDeploymentStatus().setHttpRouteDrainPending(null);
         context.getDeploymentStatus().setHttpRouteReadyRevision(null);
+        // The drain intent records a committed cutover and outlives the route. It is cleared with
+        // the other transition markers.
     }
 
     /** Return the acknowledged revision, never trusting conditions returned by a write. */
