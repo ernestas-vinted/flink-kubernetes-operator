@@ -2850,7 +2850,7 @@ public class FlinkBlueGreenDeploymentControllerTest {
         routing.assertHttpRouteBackend(BLUE_CLUSTER_ID);
 
         var deployment = rs.deployment;
-        var routeSpec = deployment.getSpec().routing.getHttpRoute();
+        var routeSpec = deployment.getSpec().getHttpRoute();
         deployment.getSpec().setHttpRoute(null);
         rs = reconcile(deployment);
         assertThat(routing.getHttpRoute()).isNull();
